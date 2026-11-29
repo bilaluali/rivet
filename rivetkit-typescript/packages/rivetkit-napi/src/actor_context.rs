@@ -47,6 +47,19 @@ pub(crate) type RegisteredTask = Pin<Box<dyn Future<Output = ()> + Send + 'stati
 static ACTOR_CONTEXT_SHARED: LazyLock<SccHashMap<String, Weak<ActorContextShared>>> =
 	LazyLock::new(SccHashMap::new);
 
+/// Runtime-state references given up where no `Env` was available. An actor
+/// restart and a context drop run on tokio workers, and `Ref::unref` needs the
+/// env that created the reference, so each one waits here for the next
+/// runtime-state call from that env.
+static RETIRED_RUNTIME_STATES: Mutex<Vec<RuntimeStateRef>> = Mutex::new(Vec::new());
+
+/// The JS runtime-state object of one actor wake cycle.
+struct RuntimeStateRef {
+	/// Identifies the env that created `reference`.
+	env: usize,
+	reference: Ref<()>,
+}
+
 /// N-API wrapper around `rivetkit-core::ActorContext`.
 #[derive(Clone)]
 #[napi]
@@ -62,7 +75,7 @@ struct ActorContextShared {
 	abort_token: Mutex<Option<CoreCancellationToken>>,
 	run_restart: Mutex<Option<RunRestartHook>>,
 	task_sender: Mutex<Option<UnboundedSender<RegisteredTask>>>,
-	runtime_state: Mutex<Option<Ref<()>>>,
+	runtime_state: Mutex<Option<RuntimeStateRef>>,
 	end_reason: Mutex<Option<EndReason>>,
 	keep_awake_regions: Mutex<BTreeMap<u32, KeepAwakeRegion>>,
 	websocket_callback_regions: Mutex<BTreeMap<u32, WebSocketCallbackRegion>>,
@@ -885,24 +898,37 @@ impl ActorContextShared {
 	}
 
 	fn runtime_state(&self, env: Env) -> napi::Result<JsObject> {
+		release_retired_runtime_states(env);
 		let mut runtime_state = self.runtime_state.lock();
-		if let Some(reference) = runtime_state.as_ref() {
-			return env.get_reference_value(reference);
+		if let Some(state) = runtime_state.as_ref() {
+			return env.get_reference_value(&state.reference);
 		}
 
 		let reference = env.create_reference(env.create_object()?)?;
 		let state = env.get_reference_value(&reference)?;
-		*runtime_state = Some(reference);
+		*runtime_state = Some(RuntimeStateRef {
+			env: env.raw() as usize,
+			reference,
+		});
 		Ok(state)
 	}
 
 	fn clear_runtime_state(&self, env: Env) -> napi::Result<()> {
-		let Some(mut reference) = self.runtime_state.lock().take() else {
+		release_retired_runtime_states(env);
+		let Some(mut state) = self.runtime_state.lock().take() else {
 			return Ok(());
 		};
 
-		reference.unref(env)?;
+		state.reference.unref(env)?;
 		Ok(())
+	}
+
+	/// Gives up the runtime-state object where there is no `Env` to release it
+	/// with.
+	fn retire_runtime_state(&self) {
+		if let Some(state) = self.runtime_state.lock().take() {
+			RETIRED_RUNTIME_STATES.lock().push(state);
+		}
 	}
 
 	#[allow(dead_code)]
@@ -969,14 +995,7 @@ impl ActorContextShared {
 		*self.abort_token.lock() = None;
 		*self.run_restart.lock() = None;
 		*self.task_sender.lock() = None;
-		// napi Ref::unref requires an Env; this function runs on tokio workers
-		// with no Env available. Dropping without unref panics a debug_assert in
-		// napi-rs and silently leaks the napi reference slot in release. Forget
-		// instead so debug matches release behavior. Leak is bounded to one
-		// JsObject per actor wake cycle until the process exits.
-		if let Some(old) = self.runtime_state.lock().take() {
-			std::mem::forget(old);
-		}
+		self.retire_runtime_state();
 		*self.end_reason.lock() = None;
 		*self.keep_awake_regions.lock() = BTreeMap::new();
 		*self.websocket_callback_regions.lock() = BTreeMap::new();
@@ -988,9 +1007,31 @@ impl ActorContextShared {
 
 impl Drop for ActorContextShared {
 	fn drop(&mut self) {
-		// Same Env-less drop problem as reset_runtime_state. See comment there.
-		if let Some(old) = self.runtime_state.lock().take() {
-			std::mem::forget(old);
+		self.retire_runtime_state();
+	}
+}
+
+/// Releases the runtime-state references `env` created that were retired
+/// since its last call.
+fn release_retired_runtime_states(env: Env) {
+	let current = env.raw() as usize;
+	let retired: Vec<RuntimeStateRef> = {
+		let mut pending = RETIRED_RUNTIME_STATES.lock();
+		if pending.is_empty() {
+			return;
+		}
+		let (retired, others) = std::mem::take(&mut *pending)
+			.into_iter()
+			.partition(|state| state.env == current);
+		*pending = others;
+		retired
+	};
+
+	for mut state in retired {
+		if let Err(error) = state.reference.unref(env) {
+			tracing::warn!(?error, "failed to release retired actor runtime state");
+			// napi-rs asserts in debug builds that a dropped `Ref` was released.
+			std::mem::forget(state.reference);
 		}
 	}
 }
