@@ -1,5 +1,6 @@
 pub mod actor_context;
 pub mod actor_factory;
+pub mod callback_promise;
 pub mod cancellation_token;
 pub mod connection;
 pub mod database;

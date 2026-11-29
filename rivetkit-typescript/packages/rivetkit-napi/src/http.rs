@@ -1,10 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
-use napi::{
-	Env, JsObject,
-	bindgen_prelude::{Buffer, Promise},
-};
+use napi::{Env, JsObject, bindgen_prelude::Buffer};
 use napi_derive::napi;
 use rivetkit_core::{
 	ActorContext as CoreActorContext, ActorHttpResponse, HTTP_BODY_STREAM_CHANNEL_CAPACITY,
@@ -16,6 +13,7 @@ use tokio::sync::{Mutex, mpsc};
 use crate::{
 	actor_context::ActorContext,
 	actor_factory::{CallbackTsfn, TsfnPayloadSummary, callback_error, log_tsfn_invocation},
+	callback_promise::CallbackPromise,
 	cancellation_token::CancellationToken,
 };
 
@@ -192,7 +190,7 @@ pub(crate) async fn call_request(
 
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<JsHttpResponse>>(Ok(payload))
+		.call_async::<CallbackPromise<JsHttpResponse>>(Ok(payload))
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	let response = promise

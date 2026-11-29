@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 
 use anyhow::Error;
-use napi::bindgen_prelude::{Buffer, Promise};
+use napi::bindgen_prelude::Buffer;
 use napi::threadsafe_function::{
 	ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
 };
@@ -30,6 +30,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken as CoreCancellationToken;
 
 use crate::actor_factory::{BridgeRivetErrorContext, anyhow_error_from_js_reason};
+use crate::callback_promise::CallbackPromise;
 use crate::connection::ConnHandle;
 use crate::database::{JsActorStateTransaction, JsNativeDatabase, transaction_timeout};
 use crate::kv::Kv;
@@ -662,8 +663,8 @@ impl ActorContext {
 		self.shared.end_keep_awake(region_id);
 	}
 
-	#[napi]
-	pub fn keep_awake(&self, promise: Promise<serde_json::Value>) -> napi::Result<()> {
+	#[napi(ts_args_type = "promise: Promise<any>")]
+	pub fn keep_awake(&self, promise: CallbackPromise<serde_json::Value>) -> napi::Result<()> {
 		self.inner.spawn_work(ActorWorkKind::KeepAwake, async move {
 			if let Err(error) = promise.await {
 				tracing::warn!(?error, "actor keep_awake promise rejected");
@@ -781,8 +782,8 @@ impl ActorContext {
 		self.inner.broadcast(&name, args.as_ref());
 	}
 
-	#[napi]
-	pub fn wait_until(&self, promise: Promise<serde_json::Value>) -> napi::Result<()> {
+	#[napi(ts_args_type = "promise: Promise<any>")]
+	pub fn wait_until(&self, promise: CallbackPromise<serde_json::Value>) -> napi::Result<()> {
 		self.inner.wait_until(async move {
 			if let Err(error) = promise.await {
 				tracing::warn!(?error, "actor wait_until promise rejected");
@@ -801,8 +802,8 @@ impl ActorContext {
 		self.inner.wait_for_tracked_shutdown_work_unbounded().await;
 	}
 
-	#[napi]
-	pub fn register_task(&self, promise: Promise<serde_json::Value>) -> napi::Result<()> {
+	#[napi(ts_args_type = "promise: Promise<any>")]
+	pub fn register_task(&self, promise: CallbackPromise<serde_json::Value>) -> napi::Result<()> {
 		self.shared
 			.register_task(Box::pin(async move {
 				if let Err(error) = promise.await {
@@ -1093,7 +1094,7 @@ async fn call_disconnect_predicate(
 		"invoking napi TSF callback"
 	);
 	let promise = callback
-		.call_async::<Promise<bool>>(Ok(DisconnectPredicatePayload { conn }))
+		.call_async::<CallbackPromise<bool>>(Ok(DisconnectPredicatePayload { conn }))
 		.await
 		.map_err(disconnect_predicate_error)?;
 

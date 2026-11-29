@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use napi::bindgen_prelude::{Buffer, Env, Promise};
+use napi::bindgen_prelude::{Buffer, Env};
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction};
 use napi::{JsFunction, JsObject};
 use napi_derive::napi;
@@ -21,6 +21,7 @@ use tokio::sync::{Mutex as TokioMutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken as CoreCancellationToken;
 
 use crate::actor_factory::NapiActorFactory;
+use crate::callback_promise::CallbackPromise;
 use crate::cancellation_token::CancellationToken;
 use crate::http::HttpResponseBodyStream;
 use crate::{NapiInvalidState, napi_anyhow_error};
@@ -733,7 +734,7 @@ fn application_fetch_from_tsfn(callback: ApplicationFetchTsfn) -> ApplicationFet
 		Box::pin(async move {
 			let (body_tx, body_rx) = mpsc::channel(HTTP_BODY_STREAM_CHANNEL_CAPACITY);
 			let promise = callback
-				.call_async::<Promise<JsApplicationResponse>>(Ok(ApplicationFetchPayload {
+				.call_async::<CallbackPromise<JsApplicationResponse>>(Ok(ApplicationFetchPayload {
 					request,
 					response_stream: HttpResponseBodyStream::new(body_tx),
 				}))
@@ -789,7 +790,9 @@ async fn deliver_stream_event(
 	callback: &ThreadsafeFunction<ServerlessStreamEvent, ErrorStrategy::CalleeHandled>,
 	event: ServerlessStreamEvent,
 ) -> napi::Result<()> {
-	let promise = callback.call_async::<Promise<()>>(Ok(event)).await?;
+	let promise = callback
+		.call_async::<CallbackPromise<()>>(Ok(event))
+		.await?;
 	promise.await
 }
 

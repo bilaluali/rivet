@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use napi::bindgen_prelude::{Buffer, Promise};
+use napi::bindgen_prelude::Buffer;
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction};
 use napi::{Env, JsFunction, JsObject};
 use napi_derive::napi;
@@ -16,6 +16,7 @@ use rivetkit_core::{
 };
 
 use crate::actor_context::{ActorContext, StateDeltaPayload};
+use crate::callback_promise::CallbackPromise;
 use crate::cancellation_token::CancellationToken;
 use crate::connection::ConnHandle;
 use crate::http::{HttpRequestPayload, build_http_request_payload, build_request_object};
@@ -522,7 +523,7 @@ where
 {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<()>>(Ok(payload))
+		.call_async::<CallbackPromise<()>>(Ok(payload))
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	promise
@@ -540,7 +541,7 @@ where
 {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<bool>>(Ok(payload))
+		.call_async::<CallbackPromise<bool>>(Ok(payload))
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	promise
@@ -559,7 +560,7 @@ where
 {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<Buffer>>(Ok(payload))
+		.call_async::<CallbackPromise<Buffer>>(Ok(payload))
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	let buffer = promise
@@ -579,7 +580,7 @@ where
 {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<Option<Buffer>>>(Ok(payload))
+		.call_async::<CallbackPromise<Option<Buffer>>>(Ok(payload))
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	let buffer = promise
@@ -596,7 +597,7 @@ pub(crate) async fn call_queue_send(
 ) -> Result<JsQueueSendResult> {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<JsQueueSendResult>>(Ok(payload))
+		.call_async::<CallbackPromise<JsQueueSendResult>>(Ok(payload))
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	promise
@@ -612,7 +613,7 @@ pub(crate) async fn call_state_delta_payload(
 ) -> Result<StateDeltaPayload> {
 	log_tsfn_invocation(callback_name, &payload);
 	let promise = callback
-		.call_async::<Promise<StateDeltaPayload>>(Ok(payload))
+		.call_async::<CallbackPromise<StateDeltaPayload>>(Ok(payload))
 		.await
 		.map_err(|error| callback_error(callback_name, error))?;
 	promise
