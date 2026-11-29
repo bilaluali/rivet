@@ -39,6 +39,12 @@ jobs:
             "$BUILDER_IMAGE" \
             cargo test -p rivetkit-core --lib \
               envoy_http_request_counter_does_not_keep_context_alive
+      - name: Actors are stopped when the envoy is forced to stop
+        run: |
+          docker run --rm -v "$PWD:/build" -w /build \
+            -e RUSTFLAGS="--cfg tokio_unstable" \
+            "$BUILDER_IMAGE" \
+            cargo test -p rivet-envoy-client --test interrupted_shutdown
 
   build:
     name: Build ${{ matrix.platform }}
