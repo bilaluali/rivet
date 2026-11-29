@@ -51,12 +51,25 @@ static ACTOR_CONTEXT_SHARED: LazyLock<SccHashMap<String, Weak<ActorContextShared
 /// restart and a context drop run on tokio workers, and `Ref::unref` needs the
 /// env that created the reference, so each one waits here for the next
 /// runtime-state call from that env.
-static RETIRED_RUNTIME_STATES: Mutex<Vec<RuntimeStateRef>> = Mutex::new(Vec::new());
+static RUNTIME_STATE_ENVS: Mutex<RuntimeStateEnvs> = Mutex::new(RuntimeStateEnvs {
+	next_id: 0,
+	live: BTreeMap::new(),
+	retired: Vec::new(),
+});
+
+struct RuntimeStateEnvs {
+	next_id: u64,
+	/// Envs that hold runtime states and have not been torn down, by
+	/// `napi_env` address. The id tells an env from a later one at the same
+	/// address.
+	live: BTreeMap<usize, u64>,
+	retired: Vec<RuntimeStateRef>,
+}
 
 /// The JS runtime-state object of one actor wake cycle.
 struct RuntimeStateRef {
-	/// Identifies the env that created `reference`.
-	env: usize,
+	/// Id in `RuntimeStateEnvs::live` of the env that created `reference`.
+	env_id: u64,
 	reference: Ref<()>,
 }
 
@@ -904,12 +917,10 @@ impl ActorContextShared {
 			return env.get_reference_value(&state.reference);
 		}
 
+		let env_id = runtime_state_env_id(env)?;
 		let reference = env.create_reference(env.create_object()?)?;
 		let state = env.get_reference_value(&reference)?;
-		*runtime_state = Some(RuntimeStateRef {
-			env: env.raw() as usize,
-			reference,
-		});
+		*runtime_state = Some(RuntimeStateRef { env_id, reference });
 		Ok(state)
 	}
 
@@ -926,8 +937,16 @@ impl ActorContextShared {
 	/// Gives up the runtime-state object where there is no `Env` to release it
 	/// with.
 	fn retire_runtime_state(&self) {
-		if let Some(state) = self.runtime_state.lock().take() {
-			RETIRED_RUNTIME_STATES.lock().push(state);
+		let Some(state) = self.runtime_state.lock().take() else {
+			return;
+		};
+
+		let mut envs = RUNTIME_STATE_ENVS.lock();
+		if envs.live.values().any(|id| *id == state.env_id) {
+			envs.retired.push(state);
+		} else {
+			// The env is gone and took the object with it.
+			forget_runtime_state(state);
 		}
 	}
 
@@ -1011,29 +1030,62 @@ impl Drop for ActorContextShared {
 	}
 }
 
+/// Returns the id of `env` in `RuntimeStateEnvs::live`, registering it on its
+/// first runtime state.
+fn runtime_state_env_id(mut env: Env) -> napi::Result<u64> {
+	let address = env.raw() as usize;
+	let mut envs = RUNTIME_STATE_ENVS.lock();
+	if let Some(id) = envs.live.get(&address) {
+		return Ok(*id);
+	}
+
+	let id = envs.next_id;
+	// A reference must not be released once its env is torn down, and a later
+	// env can reuse the address.
+	env.add_env_cleanup_hook(id, move |id| {
+		let mut envs = RUNTIME_STATE_ENVS.lock();
+		envs.live.retain(|_, live_id| *live_id != id);
+		let (gone, others): (Vec<_>, Vec<_>) = std::mem::take(&mut envs.retired)
+			.into_iter()
+			.partition(|state| state.env_id == id);
+		envs.retired = others;
+		gone.into_iter().for_each(forget_runtime_state);
+	})?;
+	envs.next_id += 1;
+	envs.live.insert(address, id);
+	Ok(id)
+}
+
 /// Releases the runtime-state references `env` created that were retired
 /// since its last call.
 fn release_retired_runtime_states(env: Env) {
-	let current = env.raw() as usize;
 	let retired: Vec<RuntimeStateRef> = {
-		let mut pending = RETIRED_RUNTIME_STATES.lock();
-		if pending.is_empty() {
+		let mut envs = RUNTIME_STATE_ENVS.lock();
+		if envs.retired.is_empty() {
 			return;
 		}
-		let (retired, others) = std::mem::take(&mut *pending)
+		let Some(env_id) = envs.live.get(&(env.raw() as usize)).copied() else {
+			return;
+		};
+		let (retired, others): (Vec<_>, Vec<_>) = std::mem::take(&mut envs.retired)
 			.into_iter()
-			.partition(|state| state.env == current);
-		*pending = others;
+			.partition(|state| state.env_id == env_id);
+		envs.retired = others;
 		retired
 	};
 
 	for mut state in retired {
 		if let Err(error) = state.reference.unref(env) {
 			tracing::warn!(?error, "failed to release retired actor runtime state");
-			// napi-rs asserts in debug builds that a dropped `Ref` was released.
-			std::mem::forget(state.reference);
+			forget_runtime_state(state);
 		}
 	}
+}
+
+/// Drops a runtime-state reference that cannot be released. napi-rs asserts in
+/// debug builds that a dropped `Ref` was released.
+fn forget_runtime_state(state: RuntimeStateRef) {
+	std::mem::forget(state.reference);
 }
 
 fn actor_context_shared(actor_id: &str) -> Arc<ActorContextShared> {
