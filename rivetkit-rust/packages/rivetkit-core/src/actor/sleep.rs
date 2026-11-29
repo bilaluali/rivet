@@ -902,8 +902,16 @@ impl ActorContext {
 		// decrement goes through a rivetkit-core guard. Hook every transition
 		// into the sleep activity notify so the sleep deadline gets
 		// re-evaluated when a request starts or completes.
-		let ctx = self.clone();
+		//
+		// The context caches the counter, so the callback holds a weak
+		// reference. A strong one would form a cycle that keeps the context,
+		// its envoy handle and every registry callback alive after the actor
+		// stops.
+		let weak_ctx = self.downgrade();
 		counter.register_change_callback(Arc::new(move || {
+			let Some(ctx) = ActorContext::from_weak(&weak_ctx) else {
+				return;
+			};
 			ctx.0
 				.metrics
 				.set_http_requests_active(ctx.active_http_request_count());

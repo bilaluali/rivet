@@ -1011,6 +1011,40 @@ mod moved_tests {
 	}
 
 	#[tokio::test]
+	async fn envoy_http_request_counter_does_not_keep_context_alive() {
+		let ctx = super::new_with_kv(
+			"actor-http-counter-cycle",
+			"actor",
+			Vec::new(),
+			"local",
+			crate::kv::tests::new_in_memory(),
+		);
+		ctx.configure_envoy(
+			build_envoy_handle_with_live_connections(
+				"actor-http-counter-cycle",
+				1,
+				HashSet::new(),
+				Vec::new(),
+			),
+			Some(1),
+		);
+		assert!(
+			ctx.0.sleep.http_request_counter.lock().is_some(),
+			"configure_envoy should cache the envoy HTTP request counter"
+		);
+
+		// The context caches the counter and the counter stores the change
+		// callback, so a strong context reference in that callback would keep
+		// the context, its envoy handle and the registry callbacks alive forever.
+		let weak = ctx.downgrade();
+		drop(ctx);
+		assert!(
+			weak.upgrade().is_none(),
+			"HTTP request counter callback must not keep the actor context alive"
+		);
+	}
+
+	#[tokio::test]
 	async fn disconnect_conns_continues_past_per_conn_errors() {
 		let ctx = super::new_with_kv(
 			"actor-disconnect-conns",
