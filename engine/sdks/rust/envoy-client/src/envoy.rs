@@ -449,7 +449,8 @@ fn start_envoy_sync_inner(config: EnvoyConfig) -> EnvoyHandle {
 	handle
 }
 
-async fn envoy_loop(
+/// Runs one envoy until it stops. Public so tests can drive the loop without a transport.
+pub async fn envoy_loop(
 	mut ctx: EnvoyContext,
 	mut rx: mpsc::UnboundedReceiver<ToEnvoyMessage>,
 	start_tx: tokio::sync::watch::Sender<()>,
@@ -613,6 +614,21 @@ async fn envoy_loop(
 	fail_sqlite_requests_with_shutdown(&mut ctx);
 	fail_remote_sqlite_requests_with_shutdown(&mut ctx);
 
+	// A graceful drain only reaches this point once every actor has stopped. Any
+	// actor still hosted here was never stopped by the engine: the drain was
+	// interrupted (forced stop after a drain timeout) or the loop was evicted.
+	// Dropping its handle alone ends the envoy-side task without ever calling
+	// `on_actor_stop`, which leaves the runtime's actor task, its context and
+	// its callbacks alive forever. Revoke local execution through the same path
+	// the lost threshold uses so the runtime tears those actors down.
+	let abandoned = stop_hosted_actors_lost(&ctx);
+	if abandoned > 0 {
+		tracing::warn!(
+			actors = abandoned,
+			"stopping actors the engine did not stop before the envoy shut down"
+		);
+	}
+
 	ctx.actors.clear();
 	ctx.shared
 		.actors
@@ -662,6 +678,20 @@ pub fn send_to_envoy_tx(
 		}
 		Err(e) => Err(e),
 	}
+}
+
+/// Tells every actor that is still hosted to stop without the engine, as the lost threshold
+/// does. Returns how many were told. Actors already tearing down ignore the signal.
+fn stop_hosted_actors_lost(ctx: &EnvoyContext) -> usize {
+	let mut stopped = 0usize;
+	for generations in ctx.actors.values() {
+		for entry in generations.values() {
+			if !entry.handle.is_closed() && entry.handle.send(ToActor::Lost).is_ok() {
+				stopped += 1;
+			}
+		}
+	}
+	stopped
 }
 
 /// Runs when the engine has been unreachable for the `envoy_lost_threshold` it advertised in the
