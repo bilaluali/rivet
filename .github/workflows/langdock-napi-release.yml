@@ -1,0 +1,142 @@
+name: Langdock rivetkit-napi release
+
+# Builds the rivetkit-napi addon from a Langdock patch tag and attaches one npm
+# tarball per platform to a GitHub release. Upstream publish.yaml refuses to
+# run outside rivet-dev/rivet, and 2.3.x gets no upstream releases anymore.
+#
+# Tag format: v<upstream version>-langdock.<n>, for example v2.3.33-langdock.1.
+# The tarballs replace @rivetkit/rivetkit-napi-linux-{x64,arm64}-gnu through a
+# pnpm override. Every other rivetkit package stays on the upstream release.
+
+on:
+  push:
+    tags:
+      - "v*-langdock.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+env:
+  # Same image the upstream build Dockerfiles start from (glibc 2.31).
+  BUILDER_IMAGE: ghcr.io/rivet-dev/rivet/builder-base-linux-gnu:0e33ceb98
+
+jobs:
+  test:
+    name: Regression test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Actor context is released after stop
+        run: |
+          docker run --rm -v "$PWD:/build" -w /build \
+            -e RUSTFLAGS="--cfg tokio_unstable" \
+            "$BUILDER_IMAGE" \
+            cargo test -p rivetkit-core --lib \
+              envoy_http_request_counter_does_not_keep_context_alive
+
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux-x64-gnu
+          - linux-arm64-gnu
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+      - name: Build addon
+        run: |
+          docker build \
+            --build-arg BUILD_TARGET=rivetkit-napi \
+            --build-arg BUILD_MODE=release \
+            -f "docker/build/${{ matrix.platform }}.Dockerfile" \
+            -t "builder-${{ matrix.platform }}" \
+            .
+          container="$(docker create "builder-${{ matrix.platform }}")"
+          mkdir -p artifacts
+          docker cp "$container:/artifacts/rivetkit-napi.${{ matrix.platform }}.node" artifacts/
+          docker rm "$container"
+          ls -la artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: napi-${{ matrix.platform }}
+          path: artifacts/rivetkit-napi.${{ matrix.platform }}.node
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: [test, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: napi-*
+          merge-multiple: true
+      - name: Pack npm tarballs
+        id: pack
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          upstream="${version%%-langdock.*}"
+          source="$(node -p "require('./rivetkit-typescript/packages/rivetkit-napi/package.json').version")"
+          if [ "$upstream" != "$source" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME is not based on source version $source."
+            exit 1
+          fi
+
+          mkdir -p dist
+          for platform in linux-x64-gnu linux-arm64-gnu; do
+            package="rivetkit-typescript/packages/rivetkit-napi/npm/$platform"
+            cp "artifacts/rivetkit-napi.$platform.node" "$package/"
+            (
+              cd "$package"
+              npm pkg set version="$version"
+              npm pkg set repository.type=git \
+                repository.url="https://github.com/$GITHUB_REPOSITORY.git" \
+                repository.directory="rivetkit-typescript/packages/rivetkit-napi"
+              npm pack --pack-destination "$GITHUB_WORKSPACE/dist"
+            )
+          done
+
+          cd dist
+          sha256sum -- *.tgz > SHA256SUMS
+          {
+            echo "Built from \`$GITHUB_SHA\` (\`$GITHUB_REF_NAME\`): upstream v$upstream plus the Langdock patches on this tag."
+            echo
+            echo "| Tarball | npm integrity |"
+            echo "| --- | --- |"
+            for tarball in *.tgz; do
+              echo "| \`$tarball\` | \`sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)\` |"
+            done
+          } > ../release-notes.md
+          cat SHA256SUMS ../release-notes.md
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tgz
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tgz dist/SHA256SUMS \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file release-notes.md
